@@ -1,5 +1,4 @@
-
-import logging
+﻿import logging
 from typing import Callable
 
 from backend.core.events import CadenceEvent
@@ -8,6 +7,7 @@ from backend.analyzers.rule_analyzer import RuleBasedAnalyzer
 from backend.diagnostics.prompt_builder import build_diagnostic_prompt
 from backend.diagnostics.response_parser import parse_agy_response
 from backend.analyzers.rule_manager import RuleManager
+from backend.recovery.recovery_manager import RecoveryManager
 
 logger = logging.getLogger(__name__)
 
@@ -15,16 +15,16 @@ logger = logging.getLogger(__name__)
 class EventProcessor:
     """Central distribution point for Cadence monitoring events."""
 
-    def __init__(self, agy_bridge=None):
+    def __init__(self, agy_bridge=None, recovery_manager=None):
         self._handlers: list[Callable[[CadenceEvent], None]] = []
 
         self.analyzer = RuleBasedAnalyzer()
         self.rule_manager = RuleManager()
+        self.recovery_manager = recovery_manager or RecoveryManager()
         self.agy_bridge = agy_bridge
 
         self.register_handler(save_event)
         self.register_handler(self._analyze_and_save)
-     
 
     def register_handler(
         self,
@@ -35,8 +35,30 @@ class EventProcessor:
         if handler not in self._handlers:
             self._handlers.append(handler)
 
+    def _propose_recovery(self, event: CadenceEvent, diagnosis_issue: str) -> None:
+        """Create a pending repair proposal for ERROR/FATAL events (never auto-executes)."""
+
+        if event.severity not in ("error", "fatal"):
+            return
+
+        try:
+            proposal = self.recovery_manager.propose_repair(
+                event_id=event.event_id,
+                diagnosis=diagnosis_issue,
+            )
+            logger.info(
+                "Pending repair proposal created | Repair ID: %s | Event ID: %s",
+                proposal["repair_id"],
+                event.event_id,
+            )
+        except Exception:
+            logger.exception(
+                "Failed to create recovery proposal for event %s.",
+                event.event_id,
+            )
+
     def _analyze_and_save(self, event: CadenceEvent) -> None:
-        """Run Python analysis and selectively escalate to AGY."""
+        """Run Python analysis, selectively escalate to AGY, and propose recovery."""
 
         result = self.analyzer.analyze(event)
 
@@ -44,6 +66,7 @@ class EventProcessor:
         save_diagnosis(result, engine="python")
 
         if not result.requires_ai:
+            self._propose_recovery(event, result.detected_issue)
             return
 
         logger.warning(
@@ -54,6 +77,7 @@ class EventProcessor:
         # AGY is optional and must be explicitly injected.
         if self.agy_bridge is None:
             logger.info("AGY bridge is not enabled.")
+            self._propose_recovery(event, result.detected_issue)
             return
 
         try:
@@ -99,12 +123,15 @@ class EventProcessor:
                         event.event_id
                     )
 
+            self._propose_recovery(event, diagnosis.detected_issue)
+
         except Exception:
             # AGY failure must not erase the Python diagnosis.
             logger.exception(
                 "AGY diagnosis failed for event %s.",
                 event.event_id
             )
+            self._propose_recovery(event, result.detected_issue)
 
     def publish(self, event: CadenceEvent) -> int:
         """Distribute events while isolating handler failures."""

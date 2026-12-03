@@ -1,5 +1,4 @@
-
-import logging
+﻿import logging
 import subprocess
 import time
 from backend.core.events import (
@@ -26,22 +25,22 @@ class CIWMonitor:
         self.retry_count = 0
 
     def process_line(self, line: str) -> None:
-        """Convert meaningful CIW output into structured events."""
+        """Convert meaningful CIW output, warning, and error records into events."""
 
         message = line.strip()
 
         if not message:
             return
 
-        # Ignore CIW input, timing and prompt records.
-        if message.startswith((r"\i", r"\t", r"\p")):
+        # Ignore CIW input, timing, prompt, and internal control records.
+        if message.startswith((r"\i", r"\t", r"\p", r"\a", r"\r", r"\#")):
             return
 
-        # Process only CIW output records.
-        if not message.startswith(r"\o"):
+        # Process CIW output (\o), error (\e), and warning (\w) records.
+        if not message.startswith((r"\o", r"\e", r"\w")):
             return
 
-        # Remove the CIW output marker.
+        prefix = message[:2]
         message = message[2:].strip()
 
         if not message:
@@ -51,9 +50,9 @@ class CIWMonitor:
 
         if "FATAL" in upper_message:
             severity = EventSeverity.FATAL
-        elif "ERROR" in upper_message:
+        elif prefix == r"\e" or "ERROR" in upper_message:
             severity = EventSeverity.ERROR
-        elif "WARNING" in upper_message or "WARN" in upper_message:
+        elif prefix == r"\w" or "WARNING" in upper_message or "WARN" in upper_message:
             severity = EventSeverity.WARNING
         else:
             severity = EventSeverity.INFO
@@ -74,8 +73,6 @@ class CIWMonitor:
             event.event_id
         )
 
-   
-    
     def start(self) -> None:
         """Stream CIW logs with controlled SSH reconnection."""
 
@@ -167,7 +164,6 @@ class CIWMonitor:
 
         finally:
             self.stop()
-
 
     def stop(self) -> None:
         """Stop the remote log stream."""
